@@ -6,7 +6,7 @@ import logging
 import time
 from collections import deque
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, fields
 from functools import partial
 from multiprocessing.reduction import ForkingPickler
@@ -1691,6 +1691,8 @@ class BaseModelAgent:
                                             replayssm_buffer_len=self.model_config.replayssm_buffer_len)
         patched_model = build_patched_model(self.model_config, device=device, build_model_ctx=build_model_ctx)
         logger.debug(msg_with_rank(rank, 'loading weights.'))
+        # An empty model holds no valid weight, so its next IPC update must write every one.
+        self._weights_need_full_load = self.misc_config.empty_init
         if not self.misc_config.empty_init:
             load_model_weights(patched_model, model_path, device=device,
                                runai_config=self.backend_config.model_loader_extra_config)
@@ -2219,22 +2221,42 @@ class BaseModelAgent:
                 local_error = f'{type(exc).__name__}: {exc}'
                 raise
 
-        worker.update_weights_from_ipc(
-            ctx,
-            zmq_handle,
-            device_id=device_id,
-            run=_load_weights,
-            post_hook=None if versioned else self._finalize_updated_weights,
-        )
-        if versioned:
-            local_error = local_error or ctx.error
-        if local_error is not None:
-            raise RuntimeError(local_error)
-        if versioned:
-            if not received_tensors:
-                raise RuntimeError('Checkpoint-engine refresh received no tensors')
-            self._finalize_updated_modules()
-            self._refresh_updated_graphs()
+        # Only a model rebuilt empty must be covered whole; others may take partial updates.
+        model = self.patched_model.get_model() if self.patched_model is not None else None
+        track = getattr(model, 'track_weight_coverage', None)
+        if not getattr(self, '_weights_need_full_load', False) or track is None:
+            track = nullcontext
+        with track() as coverage:
+
+            def _require_coverage():
+                if coverage is not None:
+                    missing = coverage.missing()
+                    if missing:
+                        raise RuntimeError(f'rank {self.rank}: the update left {len(missing)} parameters '
+                                           f'of the empty model unwritten: {missing[:20]}')
+
+            def _post_hook():
+                _require_coverage()
+                self._finalize_updated_weights()
+
+            worker.update_weights_from_ipc(
+                ctx,
+                zmq_handle,
+                device_id=device_id,
+                run=_load_weights,
+                post_hook=None if versioned else _post_hook,
+            )
+            if versioned:
+                local_error = local_error or ctx.error
+            if local_error is not None:
+                raise RuntimeError(local_error)
+            if versioned:
+                if not received_tensors:
+                    raise RuntimeError('Checkpoint-engine refresh received no tensors')
+                _require_coverage()
+                self._finalize_updated_modules()
+                self._refresh_updated_graphs()
+        self._weights_need_full_load = False
 
     @torch.inference_mode()
     def update_weights_from_ipc(self,
