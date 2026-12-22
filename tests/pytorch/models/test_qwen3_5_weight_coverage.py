@@ -12,6 +12,7 @@ from transformers import Qwen3_5ForConditionalGeneration as HFQwen3_5
 from lmdeploy.pytorch.model_inputs import StepContextManager
 from lmdeploy.pytorch.models.qwen3_5 import Qwen3_5ForConditionalGeneration
 from lmdeploy.pytorch.models.qwen3_5_mtp import Qwen3_5MTPModel
+from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
 
 
 def _config():
@@ -84,6 +85,27 @@ def test_full_stream_covers_every_shard(hf_weights):
     assert ('model.language_model.layers.1.self_attn.qkv_proj.weight', 'k') in coverage.loaded
     assert ('model.visual.blocks.0.attn.qkv.weight', 'v') in coverage.loaded
     assert model._weight_coverage is None
+
+
+@torch.inference_mode()
+def test_gdn_decay_tracks_reloaded_weights(hf_weights):
+    model = _model()
+    gdn = model.model.language_model.layers[0].linear_attn
+    weights = dict(hf_weights)
+    for value in (0., 1.):
+        a_log = torch.full_like(gdn.A_log, value)
+        weights['model.language_model.layers.0.linear_attn.A_log'] = a_log
+        with model.track_weight_coverage() as coverage:
+            model.load_weights(iter(weights.items()))
+        assert coverage.missing() == []
+        process_weights_after_loading(model)
+        torch.testing.assert_close(gdn.A_log, a_log)
+        decay = gdn.get_A_log_exp()
+        torch.testing.assert_close(decay, -a_log.float().exp())
+        assert gdn.get_A_log_exp() is decay
+
+    model.load_weights([('model.language_model.layers.0.linear_attn.dt_bias', torch.zeros_like(gdn.dt_bias))])
+    assert gdn.get_A_log_exp() is decay
 
 
 @pytest.mark.parametrize('dropped, expected', [
