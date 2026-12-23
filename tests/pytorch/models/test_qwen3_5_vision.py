@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 from transformers import Qwen3_5Config
 
 from lmdeploy.pytorch.config import override_hf_config
@@ -73,6 +74,27 @@ def test_vision_attention_and_fusion(monkeypatch, use_fa3):
     assert calls == (['rotate', 'fa3'] if use_fa3 else ['native']) * 2
     assert torch.equal(fused[ids == 3], projected[0])
     assert torch.equal(fused[ids != 3], model.get_input_embeddings()(ids)[ids != 3])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+def test_patch_embed_projects_patches_with_linear_on_cuda():
+    from lmdeploy.pytorch.models.qwen3_5 import Qwen3_5VisionPatchEmbed
+
+    config = Qwen3_5Config(
+        vision_config=dict(hidden_size=32, num_heads=2, out_hidden_size=32, intermediate_size=64,
+                           num_position_embeddings=16, patch_size=2, temporal_patch_size=2),
+        text_config=dict(hidden_size=32, vocab_size=32, num_hidden_layers=1, intermediate_size=64,
+                         layer_types=['full_attention'], num_attention_heads=1, num_key_value_heads=1, head_dim=32))
+    embed = Qwen3_5VisionPatchEmbed(config.vision_config, dtype=torch.float32, device='cuda')
+    patches = torch.randn(9, 3 * 2 * 2 * 2, device='cuda')
+    projected = embed(patches)
+    weight, bias = embed.proj.weight, embed.proj.bias
+    assert torch.equal(projected, F.linear(patches, weight.reshape(32, -1), bias))
+    reference = embed.proj(patches.view(-1, 3, 2, 2, 2)).view(-1, 32)
+    assert torch.allclose(projected, reference, atol=1e-4, rtol=1e-4)
+    cpu = Qwen3_5VisionPatchEmbed(config.vision_config, dtype=torch.float32, device='cpu')
+    cpu.load_state_dict(embed.state_dict())
+    assert torch.equal(cpu(patches.cpu()), cpu.proj(patches.cpu().view(-1, 3, 2, 2, 2)).view(-1, 32))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(), reason='requires CUDA BF16')

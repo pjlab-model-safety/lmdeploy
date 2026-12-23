@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers.configuration_utils import PretrainedConfig
 
@@ -67,7 +68,15 @@ class Qwen3_5VisionPatchEmbed(nn.Module):
                               device=device)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        target_dtype = self.proj.weight.dtype
+        weight = self.proj.weight
+        if weight.is_cuda:
+            # The kernel and stride cover exactly one patch, so this is one projection per patch. The CUDA
+            # slow-conv fallback copies the bias per output channel; F.linear is one GEMM and the expression
+            # the training side runs, so the two sides round the patch projections the same way.
+            patch_dim = self.in_channels * self.temporal_patch_size * self.patch_size**2
+            patches = hidden_states.to(weight.dtype).reshape(-1, patch_dim)
+            return F.linear(patches, weight.reshape(self.embed_dim, patch_dim), self.proj.bias)
+        target_dtype = weight.dtype
         hidden_states = hidden_states.view(-1, self.in_channels, self.temporal_patch_size, self.patch_size,
                                            self.patch_size)
         hidden_states = self.proj(hidden_states.to(dtype=target_dtype)).view(-1, self.embed_dim)
