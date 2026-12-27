@@ -9,6 +9,7 @@ import torch
 from torch import nn
 from transformers.configuration_utils import PretrainedConfig
 
+from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState, build_gated_delta_replay_state
 from lmdeploy.pytorch.consts import GDN_REPLAY_CURSOR_CACHE_NAME
 from lmdeploy.pytorch.devices import is_ascend
@@ -42,7 +43,7 @@ from lmdeploy.vl.constants import Modality
 
 from .patch import add_prefix, get_build_model_context
 from .qwen2_5_vl import Qwen2_5_VisionRotaryEmbedding as Qwen3_5VisionRotaryEmbedding
-from .qwen2_5_vl import Qwen2_5_VLVisionAttention
+from .qwen2_5_vl import Qwen2_5_VLVisionAttention as Qwen3_5VisionAttention
 from .qwen3_vl import Qwen3VLInputProcessor as Qwen3_5InputProcessor
 from .qwen3_vl import Qwen3VLVisionPatchEmbed as Qwen3_5VisionPatchEmbed
 from .utils.cudagraph import PiecewiseCudaGraphMixin
@@ -94,35 +95,6 @@ class Qwen3_5VisionMLP(nn.Module):
         return self.linear_fc2(self.act(self.linear_fc1(x)))
 
 
-class Qwen3_5VisionAttention(Qwen2_5_VLVisionAttention):
-
-    def forward(self,
-                hidden_states: torch.Tensor,
-                cu_seqlens: torch.Tensor,
-                rotary_pos_emb: tuple[torch.Tensor, torch.Tensor],
-                max_seqlen: int | None = None) -> torch.Tensor:
-        if max_seqlen is None:
-            return super().forward(hidden_states, cu_seqlens, rotary_pos_emb)
-
-        from lmdeploy.pytorch.kernels.cuda import apply_rotary_pos_emb
-        from lmdeploy.pytorch.third_party.flash_attn_interface import flash_attn_varlen_func
-
-        q, k, v = self.qkv.split_qkv(self.qkv(hidden_states))
-        # Round each FP32 product before addition, as in eager vision RoPE.
-        q, k = apply_rotary_pos_emb(q, k, *rotary_pos_emb, enable_fp32_compute=True, enable_fp_fusion=False)
-        output = flash_attn_varlen_func(q,
-                                        k,
-                                        v,
-                                        cu_seqlens_q=cu_seqlens,
-                                        cu_seqlens_k=cu_seqlens,
-                                        max_seqlen_q=max_seqlen,
-                                        max_seqlen_k=max_seqlen,
-                                        softmax_scale=self.head_dim**-0.5,
-                                        causal=False,
-                                        num_splits=1)
-        return self.proj(output.reshape(hidden_states.size(0), -1))
-
-
 class Qwen3_5VisionBlock(nn.Module):
     """Vision block."""
 
@@ -137,7 +109,12 @@ class Qwen3_5VisionBlock(nn.Module):
         self.norm1 = LayerNorm(config.hidden_size, eps=1e-6, dtype=dtype, device=device)
         self.norm2 = LayerNorm(config.hidden_size, eps=1e-6, dtype=dtype, device=device)
 
-        self.attn = Qwen3_5VisionAttention(config, dtype=dtype, device=device, prefix=add_prefix('attn', prefix))
+        self.attn = Qwen3_5VisionAttention(config,
+                                           dtype=dtype,
+                                           device=device,
+                                           prefix=add_prefix('attn', prefix),
+                                           fp32_rope=get_backend().get_name() == 'cuda',
+                                           attn_backend=getattr(config, 'attn_backend', None))
 
         self.mlp = Qwen3_5VisionMLP(config, dtype=dtype, device=device, prefix=add_prefix('mlp', prefix))
 
@@ -328,15 +305,8 @@ class Qwen3_5VisionModel(nn.Module):
                 cu_seqlens: torch.Tensor,
                 rotary_pos_emb: tuple[torch.Tensor, torch.Tensor],
                 pos_embeds: torch.Tensor,
-                grid_thw: torch.Tensor | None = None) -> torch.Tensor:
-        max_seqlen = None
-        if getattr(self.config, 'use_fa3', False):
-            # Each frame is a separate sequence; grid_thw is still on the CPU.
-            max_seqlen = int(grid_thw[:, 1:].prod(-1).max())
-        else:
-            cos, sin = rotary_pos_emb
-            rotary_pos_emb = cos.to(hidden_states.dtype), sin.to(hidden_states.dtype)
-
+                max_seqlen: int | None = None) -> torch.Tensor:
+        """forward."""
         hidden_states = self.patch_embed(hidden_states)
         hidden_states = hidden_states + pos_embeds
         cu_seqlens = torch.nn.functional.pad(cu_seqlens, (1, 0), value=0)
@@ -1034,13 +1004,17 @@ class Qwen3_5Model(nn.Module):
             if pixel_values is not None:
                 dtype = inputs_embeds.dtype
                 pixel_values = pixel_values.to(dtype)
+                if get_backend().get_name() != 'cuda':
+                    vis_pos_emb = (vis_pos_emb[0].to(dtype), vis_pos_emb[1].to(dtype))
+                # Each frame is a separate sequence; grid_thw is still on the CPU.
+                max_seqlen = int(grid_thw[:, 1:].prod(-1).max())
 
                 # get image embeds and deepstack visual embeds
                 image_embeds = self.visual(pixel_values,
                                            cu_seqlens=vis_cu_seqlens,
                                            rotary_pos_emb=vis_pos_emb,
                                            pos_embeds=pos_embeds,
-                                           grid_thw=grid_thw)
+                                           max_seqlen=max_seqlen)
 
                 # split image embeds per sample
                 split_sizes = (grid_thw.prod(-1) // self.visual.spatial_merge_size**2).tolist()
