@@ -1,7 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Iterable
 from typing import Any
 
 import torch
@@ -14,7 +13,7 @@ from lmdeploy.pytorch.nn.linear import build_colwise_linear
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 from .patch import add_prefix, get_build_model_context
-from .qwen3_5 import Qwen3_5Attention, Qwen3_5DecoderLayer, Qwen3_5MLP, Qwen3_5WeightCoverage
+from .qwen3_5 import Qwen3_5Attention, Qwen3_5DecoderLayer, Qwen3_5MLP
 from .qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
 from .utils.cudagraph import CudaGraphMeta, CudaGraphMixin
 
@@ -191,18 +190,6 @@ class Qwen3_5MTPModel(nn.Module, CudaGraphMixin):
         ],
     }
 
-    stacked_params_mapping = [
-        # (param_name, shard_name, shard_id)
-        ('.qkv_proj', '.q_proj', 'q'),
-        ('.qkv_proj', '.k_proj', 'k'),
-        ('.qkv_proj', '.v_proj', 'v'),
-        ('.gate_up_proj', '.gate_proj', 0),
-        ('.gate_up_proj', '.up_proj', 1),
-        ('.in_proj_zba', '.in_proj_z', 'z'),
-        ('.in_proj_zba', '.in_proj_b', 'b'),
-        ('.in_proj_zba', '.in_proj_a', 'a'),
-    ]
-
     def __init__(self,
                  config: PretrainedConfig,
                  ctx_mgr: StepContextManager,
@@ -224,14 +211,18 @@ class Qwen3_5MTPModel(nn.Module, CudaGraphMixin):
         self.enable_sci_mtp = getattr(config, 'enable_sci_mtp', False)
         # for router replay
 
-        bm_ctx = get_build_model_context()
         self.enable_return_routed_experts = False
         if self.num_experts is not None:
+            bm_ctx = get_build_model_context()
             self.enable_return_routed_experts = bm_ctx.enable_return_routed_experts
             # TODO support later
             self.enable_return_routed_experts = False
-        self._quantized = bm_ctx.quant_config is not None and bm_ctx.quant_config.quant_method is not None
-        self._weight_coverage: Qwen3_5WeightCoverage | None = None
+
+    def weight_coverage_exclusions(self):
+        quant = self.ctx_mgr.build_ctx.quant_config
+        if type(self) is not Qwen3_5MTPModel or (quant is not None and quant.quant_method is not None):
+            return None
+        return ()
 
     def forward(
         self,
@@ -323,8 +314,7 @@ class Qwen3_5MTPModel(nn.Module, CudaGraphMixin):
         )
 
     def _load_weight_experts(self, name: str, loaded_weight: torch.Tensor, params_dict: dict[str, nn.Parameter],
-                             expert_params_mapping: list[tuple[str]],
-                             coverage: Qwen3_5WeightCoverage | None = None):
+                             expert_params_mapping: list[tuple[str]]):
         """Load weight experts."""
         # this func is not used, but it has same layout with tranformers implementation
         # so I will keep it for now.
@@ -335,17 +325,12 @@ class Qwen3_5MTPModel(nn.Module, CudaGraphMixin):
             name = name.replace(weight_name, param_name)
             param = params_dict[name]
             load_weight(param, loaded_weight, expert_id=expert_id, shard_id=shard_id)
-            if coverage is not None:
-                coverage.add(name, (expert_id, shard_id))
             break
         else:
             param = params_dict[name]
             load_weight(param, loaded_weight)
-            if coverage is not None:
-                coverage.add(name)
 
-    def _load_weight_fused_experts(self, name: str, loaded_weight: torch.Tensor, params_dict: dict[str, nn.Parameter],
-                                   coverage: Qwen3_5WeightCoverage | None = None):
+    def _load_weight_fused_experts(self, name: str, loaded_weight: torch.Tensor, params_dict: dict[str, nn.Parameter]):
         """Load weight of fused expert weights."""
         num_experts = self.config.text_config.num_experts
         fused_gateup_name = 'gate_up_proj'
@@ -359,9 +344,6 @@ class Qwen3_5MTPModel(nn.Module, CudaGraphMixin):
                 w1, w3 = weight.chunk(2, 0)
                 load_weight(param, w1, expert_id=expert_id, shard_id='gate')
                 load_weight(param, w3, expert_id=expert_id, shard_id='up')
-                if coverage is not None:
-                    coverage.add(param_name, (expert_id, 'gate'))
-                    coverage.add(param_name, (expert_id, 'up'))
 
         elif fused_down_name in name:
 
@@ -370,8 +352,6 @@ class Qwen3_5MTPModel(nn.Module, CudaGraphMixin):
                 param = params_dict[param_name]
                 w2 = loaded_weight[expert_id]
                 load_weight(param, w2, expert_id=expert_id, shard_id='down')
-                if coverage is not None:
-                    coverage.add(param_name, (expert_id, 'down'))
 
     def _rename_interns2_preview(self, name: str, suffixs: list[str]) -> tuple[str, bool]:
         """Rename the weight name of interns2 preview model."""
@@ -392,7 +372,17 @@ class Qwen3_5MTPModel(nn.Module, CudaGraphMixin):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         """Load weights."""
-        stacked_params_mapping = self.stacked_params_mapping
+        stacked_params_mapping = [
+            # (param_name, shard_name, shard_id)
+            ('.qkv_proj', '.q_proj', 'q'),
+            ('.qkv_proj', '.k_proj', 'k'),
+            ('.qkv_proj', '.v_proj', 'v'),
+            ('.gate_up_proj', '.gate_proj', 0),
+            ('.gate_up_proj', '.up_proj', 1),
+            ('.in_proj_zba', '.in_proj_z', 'z'),
+            ('.in_proj_zba', '.in_proj_b', 'b'),
+            ('.in_proj_zba', '.in_proj_a', 'a'),
+        ]
 
         expert_params_mapping = []
         # expert map
@@ -406,7 +396,6 @@ class Qwen3_5MTPModel(nn.Module, CudaGraphMixin):
         interns2_preview_names = ['.fc.weight', '.pre_fc_norm_embedding.weight',
                                   '.pre_fc_norm_hidden.weight', '.norm.weight']
 
-        coverage = self._weight_coverage
         params_dict = dict(self.named_parameters())
         for name, loaded_weight in weights:
             if self.is_unused_checkpoint_weight(name):
@@ -418,9 +407,9 @@ class Qwen3_5MTPModel(nn.Module, CudaGraphMixin):
             name = name.replace('mtp.', 'model.')
             if '.experts' in name and '.shared_expert' not in name:
                 if name.split('.experts.', 1)[1].split('.', 1)[0].isdigit():
-                    self._load_weight_experts(name, loaded_weight, params_dict, expert_params_mapping, coverage)
+                    self._load_weight_experts(name, loaded_weight, params_dict, expert_params_mapping)
                 else:
-                    self._load_weight_fused_experts(name, loaded_weight, params_dict, coverage)
+                    self._load_weight_fused_experts(name, loaded_weight, params_dict)
             else:
                 for (param_name, weight_name, shard_id) in stacked_params_mapping:
                     if weight_name not in name:
@@ -428,67 +417,15 @@ class Qwen3_5MTPModel(nn.Module, CudaGraphMixin):
                     name = name.replace(weight_name, param_name)
                     param = params_dict[name]
                     load_weight(param, loaded_weight, shard_id=shard_id)
-                    if coverage is not None:
-                        coverage.add(name, shard_id)
                     break
                 else:
                     if '.qkv.' in name:
                         # vl attention
                         param = params_dict[name]
                         q, k, v = param.weight_spliter(loaded_weight)
-                        for shard_id, shard in zip('qkv', (q, k, v)):
-                            load_weight(param, shard, shard_id=shard_id)
-                            if coverage is not None:
-                                coverage.add(name, shard_id)
+                        load_weight(param, q, shard_id='q')
+                        load_weight(param, k, shard_id='k')
+                        load_weight(param, v, shard_id='v')
                     else:
                         param = params_dict[name]
                         load_weight(param, loaded_weight)
-                        if coverage is not None:
-                            coverage.add(name)
-
-    def _required_weight_shards(self) -> dict[str, tuple[Any, ...]]:
-        """Every parameter shard :meth:`load_weights` writes for inference on
-        this rank.
-
-        ``embed_tokens`` is the target model's, set after construction, so the
-        draft never loads it. Fused experts are required per local expert: the
-        expert-parallel loader skips the others.
-        """
-        modules = dict(self.named_modules())
-        required = {}
-        for name, _ in self.named_parameters():
-            if name.endswith('embed_tokens.weight'):
-                continue
-            if '.experts.' in name and '.shared_expert' not in name:
-                experts = modules[name.rsplit('.', 2)[0]]
-                local = experts.expert_list if experts.expert_list is not None else range(experts.num_experts)
-                if name.endswith('gate_up.weight'):
-                    required[name] = tuple((e, s) for e in local for s in ('gate', 'up'))
-                elif name.endswith('down.weight'):
-                    required[name] = tuple((e, 'down') for e in local)
-                continue
-            stacked = [shard for param, _, shard in self.stacked_params_mapping if param in name]
-            if stacked:
-                required[name] = tuple(stacked)
-            elif '.qkv.' in name:
-                required[name] = ('q', 'k', 'v')
-            else:
-                required[name] = (None, )
-        return required
-
-    @contextmanager
-    def track_weight_coverage(self) -> Iterator[Qwen3_5WeightCoverage | None]:
-        """Record every parameter shard :meth:`load_weights` writes while
-        active.
-
-        Yields ``None`` where the record would be incomplete: subclasses with their own loaders, and quantized builds
-        whose loaders also write scale parameters.
-        """
-        if type(self) is not Qwen3_5MTPModel or self._quantized:
-            yield None
-            return
-        self._weight_coverage = Qwen3_5WeightCoverage(self._required_weight_shards())
-        try:
-            yield self._weight_coverage
-        finally:
-            self._weight_coverage = None

@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Full-coverage check of checkpoint-engine IPC updates into an empty dense
 Qwen3.5 and its MTP draft."""
-from contextlib import contextmanager
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +12,7 @@ from transformers import Qwen3_5ForConditionalGeneration as HFQwen3_5
 from lmdeploy.pytorch.model_inputs import StepContextManager
 from lmdeploy.pytorch.models.qwen3_5 import Qwen3_5ForConditionalGeneration
 from lmdeploy.pytorch.models.qwen3_5_mtp import Qwen3_5MTPModel
-from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
+from lmdeploy.pytorch.weight_loader.model_weight_loader import WeightCoverage, process_weights_after_loading
 
 
 def _config():
@@ -62,29 +62,17 @@ def _model():
     return Qwen3_5ForConditionalGeneration(_config(), StepContextManager(), dtype=torch.bfloat16, device='cpu')
 
 
-def _draft(target=None):
+def _draft(target):
     config = _config()
     config.text_config.mtp_num_hidden_layers = 1
     draft = Qwen3_5MTPModel(config, StepContextManager(), dtype=torch.bfloat16, device='cpu')
     # The draft reads the target's embedding table instead of loading a copy.
-    draft.set_input_embeddings((_model() if target is None else target).get_input_embeddings())
+    draft.set_input_embeddings(target.get_input_embeddings())
     return draft
 
 
 def _without(weights, *suffixes):
     return [(name, tensor) for name, tensor in weights if not name.endswith(suffixes)]
-
-
-def test_full_stream_covers_every_shard(hf_weights):
-    model = _model()
-    with model.track_weight_coverage() as coverage:
-        # Buckets arrive one load_weights call at a time.
-        for i in range(0, len(hf_weights), 7):
-            model.load_weights(iter(hf_weights[i:i + 7]))
-    assert coverage.missing() == []
-    assert ('model.language_model.layers.1.self_attn.qkv_proj.weight', 'k') in coverage.loaded
-    assert ('model.visual.blocks.0.attn.qkv.weight', 'v') in coverage.loaded
-    assert model._weight_coverage is None
 
 
 @torch.inference_mode()
@@ -95,9 +83,7 @@ def test_gdn_decay_tracks_reloaded_weights(hf_weights):
     for value in (0., 1.):
         a_log = torch.full_like(gdn.A_log, value)
         weights['model.language_model.layers.0.linear_attn.A_log'] = a_log
-        with model.track_weight_coverage() as coverage:
-            model.load_weights(iter(weights.items()))
-        assert coverage.missing() == []
+        model.load_weights(iter(weights.items()))
         process_weights_after_loading(model)
         torch.testing.assert_close(gdn.A_log, a_log)
         decay = gdn.get_A_log_exp()
@@ -108,94 +94,7 @@ def test_gdn_decay_tracks_reloaded_weights(hf_weights):
     assert gdn.get_A_log_exp() is decay
 
 
-@pytest.mark.parametrize('dropped, expected', [
-    ('layers.1.self_attn.k_proj.weight', "model.language_model.layers.1.self_attn.qkv_proj.weight['k']"),
-    ('layers.0.mlp.up_proj.weight', 'model.language_model.layers.0.mlp.gate_up_proj.weight[1]'),
-    ('layers.0.linear_attn.in_proj_a.weight', "model.language_model.layers.0.linear_attn.in_proj_ba.weight['a']"),
-    ('layers.0.linear_attn.A_log', 'model.language_model.layers.0.linear_attn.A_log'),
-    ('visual.blocks.0.attn.qkv.bias', "model.visual.blocks.0.attn.qkv.bias['q', 'k', 'v']"),
-    ('visual.merger.linear_fc2.weight', 'model.visual.merger.linear_fc2.weight'),
-    ('lm_head.weight', 'lm_head.weight'),
-])
-def test_missing_shard_is_reported(hf_weights, dropped, expected):
-    model = _model()
-    with model.track_weight_coverage() as coverage:
-        model.load_weights(iter(_without(hf_weights, dropped)))
-    assert coverage.missing() == [expected]
-
-
-def test_tied_lm_head_and_mtp_are_not_required(hf_weights):
-    config = _config()
-    config.tie_word_embeddings = True
-    model = Qwen3_5ForConditionalGeneration(config, StepContextManager(), dtype=torch.bfloat16, device='cpu')
-    with model.track_weight_coverage() as coverage:
-        model.load_weights(iter(_without(hf_weights, 'lm_head.weight')))
-    assert coverage.missing() == []
-    assert 'lm_head.weight' not in coverage.required
-    assert not any(name.startswith('mtp.') for name, _ in coverage.loaded)
-
-
-def test_subclass_loaders_are_not_tracked():
-
-    class _Subclass(Qwen3_5ForConditionalGeneration):
-        pass
-
-    model = _Subclass(_config(), StepContextManager(), dtype=torch.bfloat16, device='cpu')
-    with model.track_weight_coverage() as coverage:
-        assert coverage is None
-
-
-def test_draft_tracks_every_shard_its_loader_writes():
-    draft = _draft()
-    weights = _mtp_weights()
-    with draft.track_weight_coverage() as coverage:
-        for i in range(0, len(weights), 4):
-            draft.load_weights(iter(weights[i:i + 4]))
-    assert coverage.missing() == []
-    assert len(coverage.required) == 12
-    # The embedding table is the target's, set after construction.
-    assert 'model.embed_tokens.weight' not in coverage.required
-    assert ('model.layers.0.self_attn.qkv_proj.weight', 'q') in coverage.loaded
-    assert ('model.layers.0.self_attn.qkv_proj.weight', 'v') in coverage.loaded
-    assert ('model.layers.0.mlp.gate_up_proj.weight', 1) in coverage.loaded
-    assert draft._weight_coverage is None
-
-
-@pytest.mark.parametrize('dropped, expected', [
-    ('mtp.layers.0.self_attn.v_proj.weight', "model.layers.0.self_attn.qkv_proj.weight['v']"),
-    ('mtp.layers.0.mlp.up_proj.weight', 'model.layers.0.mlp.gate_up_proj.weight[1]'),
-    ('mtp.fc.weight', 'model.fc.weight'),
-    ('mtp.norm.weight', 'model.norm.weight'),
-])
-def test_draft_missing_shard_is_reported(dropped, expected):
-    draft = _draft()
-    with draft.track_weight_coverage() as coverage:
-        draft.load_weights(iter(_without(_mtp_weights(), dropped)))
-    assert coverage.missing() == [expected]
-
-
-def test_draft_ignores_target_weights(hf_weights):
-    draft = _draft()
-    target_only = [(name, tensor) for name, tensor in hf_weights if not name.startswith('mtp.')]
-    with draft.track_weight_coverage() as coverage:
-        draft.load_weights(iter(target_only))
-    assert coverage.loaded == set()
-    assert len(coverage.missing()) == 12
-
-
-def test_draft_subclass_loaders_are_not_tracked():
-
-    class _Subclass(Qwen3_5MTPModel):
-        pass
-
-    config = _config()
-    config.text_config.mtp_num_hidden_layers = 1
-    draft = _Subclass(config, StepContextManager(), dtype=torch.bfloat16, device='cpu')
-    with draft.track_weight_coverage() as coverage:
-        assert coverage is None
-
-
-def _moe_draft(local_experts=None):
+def _moe_draft(target, local_experts=None):
     """A Qwen3.5 MoE draft; ``local_experts`` stands in for its expert-parallel shard."""
     config = _config()
     config.text_config.mtp_num_hidden_layers = 1
@@ -204,7 +103,7 @@ def _moe_draft(local_experts=None):
     config.text_config.moe_intermediate_size = 32
     config.text_config.shared_expert_intermediate_size = 32
     draft = Qwen3_5MTPModel(config, StepContextManager(), dtype=torch.bfloat16, device='cpu')
-    draft.set_input_embeddings(_model().get_input_embeddings())
+    draft.set_input_embeddings(target.get_input_embeddings())
     if local_experts is not None:
         experts = draft.model.layers['0'].mlp.experts
         experts.expert_list = local_experts
@@ -234,21 +133,82 @@ def _moe_mtp_weights(num_experts=4):
     return dense + [(name, torch.randn(shape).to(torch.bfloat16)) for name, shape in shapes.items()]
 
 
-@pytest.mark.parametrize('local', [None, [1, 3]])
-def test_moe_draft_requires_the_experts_its_loader_writes(local):
-    weights = _moe_mtp_weights()
-    draft = _moe_draft(local)
-    with draft.track_weight_coverage() as coverage:
-        draft.load_weights(iter(weights))
-    assert coverage.missing() == []
-    required = coverage.required['model.layers.0.mlp.experts.down.weight']
-    assert sorted({expert for expert, _ in required}) == (list(range(4)) if local is None else local)
-    draft = _moe_draft(local)
-    with draft.track_weight_coverage() as coverage:
-        draft.load_weights(iter(_without(weights, 'mtp.layers.0.mlp.experts.0.down_proj.weight')))
-    # A shard that holds other experts does not wait for them.
-    lacking = [] if local == [1, 3] else ["model.layers.0.mlp.experts.down.weight[(0, 'down')]"]
-    assert coverage.missing() == lacking
+def _load(main, weights, draft=None):
+    coverage = WeightCoverage(main, draft)
+    with coverage.track():
+        for i in range(0, len(weights), 7):
+            bucket = weights[i:i + 7]
+            main.load_weights(iter(bucket))
+            if draft is not None:
+                draft.load_weights(iter(bucket))
+    coverage.check(rank=0)
+
+
+@pytest.mark.parametrize('kind', ['dense', 'moe', 'ep'])
+def test_missing_shards_cannot_be_replaced_by_duplicates(hf_weights, kind):
+    main = _model()
+    weights = [(name, t) for name, t in hf_weights if not name.startswith('mtp.')]
+    if kind == 'dense':
+        draft = _draft(main)
+        weights += _mtp_weights()
+    else:
+        draft = _moe_draft(main, [1, 3] if kind == 'ep' else None)
+        weights += _moe_mtp_weights()
+    _load(main, weights, draft)
+    for i, (name, _) in enumerate(weights):
+        if kind != 'dense' and not name.startswith('mtp.'):
+            continue
+        incomplete = weights.copy()
+        incomplete[i] = weights[i - 1]
+        if kind == 'ep' and ('.experts.0.' in name or '.experts.2.' in name):
+            _load(main, incomplete, draft)
+        else:
+            with pytest.raises(RuntimeError, match='unwritten'):
+                _load(main, incomplete, draft)
+
+
+def test_moe_shards_ignore_storage_padding_and_replicas():
+    from lmdeploy.pytorch.nn.moe.default import LinearWeights
+
+    padded = LinearWeights(4, 2, 2, 'down', torch.float32, 'cpu', logical_num_experts=2)
+    replicated = LinearWeights(3, 2, 2, 'gate_up', torch.float32, 'cpu', expert_list=[1, 3, 1])
+    assert padded.weight_shards() == ((0, 'down'), (1, 'down'))
+    assert replicated.weight_shards() == ((1, 'gate'), (1, 'up'), (3, 'gate'), (3, 'up'))
+
+
+def test_tied_head_never_excludes_the_embedding(hf_weights):
+    config = _config()
+    config.tie_word_embeddings = True
+    model = Qwen3_5ForConditionalGeneration(config, StepContextManager(), dtype=torch.bfloat16, device='cpu')
+    weights = _without(hf_weights, 'lm_head.weight')
+    for bound in (False, True):
+        if bound:
+            model.update_weights()
+            assert model.lm_head.weight is model.get_input_embeddings().weight
+        _load(model, weights)
+        with pytest.raises(RuntimeError, match='embed_tokens.weight'):
+            _load(model, _without(weights, 'embed_tokens.weight'))
+
+
+def test_other_loaders_do_not_opt_in_by_inheritance():
+    class OtherModel(Qwen3_5ForConditionalGeneration):
+        pass
+
+    class OtherDraft(Qwen3_5MTPModel):
+        pass
+
+    config = _config()
+    config.text_config.mtp_num_hidden_layers = 1
+    for cls in (OtherModel, OtherDraft):
+        model = cls(config, StepContextManager(), dtype=torch.bfloat16, device='cpu')
+        assert model.weight_coverage_exclusions() is None
+
+
+def test_quantized_models_do_not_opt_in():
+    main = _model()
+    for model in (main, _draft(main)):
+        model.ctx_mgr.build_ctx.quant_config.quant_method = 'fp8'
+        assert model.weight_coverage_exclusions() is None
 
 
 class TestIPCUpdate:
@@ -272,11 +232,7 @@ class TestIPCUpdate:
         agent.state = SimpleNamespace(is_sleeping=True)
         agent._weights_need_full_load = need_full_load
 
-        @contextmanager
-        def _all_context():
-            yield
-
-        agent.all_context = _all_context
+        agent.all_context = nullcontext
         agent.reset_graph_runner = lambda: None
         return agent
 
@@ -290,8 +246,8 @@ class TestIPCUpdate:
         def _worker(_ctx, _handle, device_id, *, run, post_hook):
             for i in range(0, len(weights), 5):
                 run(weights[i:i + 5])
-            post_hook()
-            finalized.append(True)
+            if post_hook is not None:
+                post_hook()
 
         modules = {
             'zmq': SimpleNamespace(Context=object),
@@ -299,7 +255,7 @@ class TestIPCUpdate:
         }
         monkeypatch.setattr(agent_module.importlib, 'import_module', lambda name: modules[name])
         # Backend weight finalisation needs CUDA; its ordering is covered in test_model_agent.py.
-        monkeypatch.setattr(agent_module, 'process_weights_after_loading', lambda _model: None)
+        monkeypatch.setattr(agent_module, 'process_weights_after_loading', finalized.append)
         monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
         monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda _device: SimpleNamespace(uuid='u'))
         monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
@@ -314,7 +270,6 @@ class TestIPCUpdate:
         assert not success and not finalized
         assert "qkv_proj.weight['v']" in message
         assert agent._weights_need_full_load
-        assert agent.patched_model.get_model()._weight_coverage is None
 
     def test_empty_model_accepts_the_full_actor(self, monkeypatch, hf_weights):
         agent = self._agent(_model(), need_full_load=True)
@@ -337,7 +292,6 @@ class TestIPCUpdate:
         assert not success and not finalized
         assert 'draft' in message and 'gate_up_proj.weight[1]' in message
         assert agent._weights_need_full_load
-        assert model._weight_coverage is None and draft._weight_coverage is None
 
     def test_empty_draft_still_checks_the_target(self, monkeypatch, hf_weights):
         model = _model()
