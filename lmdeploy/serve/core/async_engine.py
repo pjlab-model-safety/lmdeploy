@@ -107,7 +107,6 @@ class PreprocessedRequest:
     trace: RequestTrace | None = None
     # Frontend-owned processor arguments, used only if PD loses its prompt cache.
     recompute_prompt: dict[str, Any] | None = None
-    input_digest: str | None = None
 
 
 # class AsyncEngine(LogitsMixin):
@@ -583,7 +582,6 @@ class AsyncEngine:
             media_io_kwargs: dict[str, Any] | None = None,
             mm_processor_kwargs: dict[str, Any] | None = None,
             image_tokens_expanded: bool = False,
-            prepared_images=None,
             **kwargs) -> PreprocessedRequest:
         """Validate and prepare one request before generation starts.
 
@@ -641,8 +639,6 @@ class AsyncEngine:
                                    'the value will not be overwritten by enable_thinking')
 
             recompute_prompt = None
-            if prepared_images is not None and (messages is not None or migration is not None):
-                raise RequestError(ErrorCode.INVALID_REQUEST, 'Prepared images require direct input IDs without PD.')
             if messages is not None:
                 self.request_logger.log_prompt(session, prompt=messages)
                 processor_args = dict(
@@ -709,9 +705,6 @@ class AsyncEngine:
                     ErrorCode.UNSUPPORTED_FEATURE,
                     "Outputting all tokens' logits or last_hidden_state is not supported when prefix caching is on.")
 
-            input_digest = None
-            if prepared_images is not None:
-                input_digest = await asyncio.to_thread(prepared_images.bind, prompt_input)
             self.request_logger.log_inputs(session,
                                            prompt=prompt,
                                            prompt_token_ids=input_ids,
@@ -726,8 +719,7 @@ class AsyncEngine:
                                        input_token_len=input_len,
                                        gen_config=gen_config,
                                        adapter_name=adapter_name,
-                                       recompute_prompt=recompute_prompt,
-                                       input_digest=input_digest)
+                                       recompute_prompt=recompute_prompt)
         except (asyncio.CancelledError, GeneratorExit):
             metrics_processor.increase_total_requests()
             metrics_processor.increase_failed_requests('cancel')
