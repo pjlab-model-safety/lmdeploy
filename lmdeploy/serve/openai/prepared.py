@@ -25,7 +25,7 @@ _GENERATION_FIELDS = {
     'input_ids', 'max_tokens', 'temperature', 'top_p', 'top_k', 'stop_token_ids', 'return_logprob',
     'skip_special_tokens', 'include_stop_str_in_output', 'stream', 'return_routed_experts',
     'routed_experts_start_len', 'top_logprobs_num', 'top_logprobs_format', 'logprob_start_len',
-    'return_timing',
+    'return_timing', 'routed_experts_format',
 }
 _Digest = Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]
 

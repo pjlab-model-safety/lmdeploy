@@ -79,6 +79,13 @@ def test_arbitrary_frames_and_repeated_tensor(context, manifest, pixels, step, m
     assert digest == hashlib.sha256(json.dumps(identity, separators=(',', ':')).encode()).hexdigest()
 
 
+def test_prepared_routes_transport(context, manifest, pixels):
+    context.engine_config.enable_return_routed_experts = True
+    manifest['generation'].update(return_routed_experts=True, routed_experts_format='base64')
+    request, _ = _read(context, _header(manifest), pixels.tobytes())
+    assert request.routed_experts_format == 'base64'
+
+
 @pytest.mark.parametrize('path,value', [
     ('format', 'other'), ('dtype', '<f2'), ('processor_id', 'short'), ('unknown', True), ('images', []),
     ('generation.prompt', 'private'), ('generation.image_data', 'private'), ('generation.media_io_kwargs', {}),
