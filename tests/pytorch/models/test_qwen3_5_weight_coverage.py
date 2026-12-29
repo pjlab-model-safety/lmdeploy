@@ -12,7 +12,7 @@ from transformers import Qwen3_5ForConditionalGeneration as HFQwen3_5
 from lmdeploy.pytorch.model_inputs import StepContextManager
 from lmdeploy.pytorch.models.qwen3_5 import Qwen3_5ForConditionalGeneration
 from lmdeploy.pytorch.models.qwen3_5_mtp import Qwen3_5MTPModel
-from lmdeploy.pytorch.weight_loader.model_weight_loader import WeightCoverage
+from lmdeploy.pytorch.weight_loader.model_weight_loader import WeightCoverage, process_weights_after_loading
 
 
 def _config():
@@ -73,6 +73,25 @@ def _draft(target):
 
 def _without(weights, *suffixes):
     return [(name, tensor) for name, tensor in weights if not name.endswith(suffixes)]
+
+
+@torch.inference_mode()
+def test_gdn_decay_tracks_reloaded_weights(hf_weights):
+    model = _model()
+    gdn = model.model.language_model.layers[0].linear_attn
+    weights = dict(hf_weights)
+    for value in (0., 1.):
+        a_log = torch.full_like(gdn.A_log, value)
+        weights['model.language_model.layers.0.linear_attn.A_log'] = a_log
+        model.load_weights(iter(weights.items()))
+        process_weights_after_loading(model)
+        torch.testing.assert_close(gdn.A_log, a_log)
+        decay = gdn.get_A_log_exp()
+        torch.testing.assert_close(decay, -a_log.float().exp())
+        assert gdn.get_A_log_exp() is decay
+
+    model.load_weights([('model.language_model.layers.0.linear_attn.dt_bias', torch.zeros_like(gdn.dt_bias))])
+    assert gdn.get_A_log_exp() is decay
 
 
 def _moe_draft(target, local_experts=None):
