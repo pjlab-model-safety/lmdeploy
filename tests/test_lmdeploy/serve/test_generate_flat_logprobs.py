@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from lmdeploy.messages import LogprobArrays, PytorchEngineConfig, TurbomindEngineConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.disagg.conn.protocol import MigrationProtocol, MigrationRequest
 from lmdeploy.serve.openai.endpoints.generate import (
     _create_flat_top_logprobs,
     _create_token_logprobs_from_arrays,
@@ -253,6 +254,27 @@ def test_empty_response():
     assert result['output_ids'] == []
     assert meta['output_token_logprobs'] is None
     assert all(meta[key] is None for key in FLAT_KEYS)
+
+
+def test_pd_decode_skips_the_migrated_token():
+    # The decode side first emits the prefill's sampled token, which has no row.
+    migration = MigrationRequest(protocol=MigrationProtocol.RDMA,
+                                 remote_engine_id='http://p',
+                                 remote_session_id=5,
+                                 remote_token_id=4,
+                                 remote_block_ids=[0])
+    rows = _rows([5, 6, 7], k=2)
+    chunks = [([4, 5], rows[:1]), ([6, 7], rows[1:])]
+    result, _ = _call(chunks, 2, 'flat', stream=False, migration_request=migration)
+    meta = result['meta_info']
+    assert result['output_ids'] == [4, 5, 6, 7]
+    assert [t for _, t in meta['output_token_logprobs']] == [5, 6, 7]
+    ids, _ = _decode(meta)
+    np.testing.assert_array_equal(ids, rows.ids[:, 1:])
+
+    body, _ = _call(chunks, 2, 'flat', stream=True, migration_request=migration)
+    metas = _stream_metas(body)
+    assert [meta['output_top_logprobs_shape'] for meta in metas] == [[1, 2], [2, 2]]
 
 
 def test_nested_stream_bytes_are_unchanged():
