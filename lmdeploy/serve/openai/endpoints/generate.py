@@ -227,6 +227,8 @@ def register(router: APIRouter, server_context) -> None:
                 prompt_tokens=res.input_token_len,
                 routed_experts=encode_routed_experts_for_http(routed_experts, request.routed_experts_format),
                 completion_tokens=res.generate_token_len,
+                timing=getattr(res, 'timing', None)
+                if res.finish_reason is not None and request.return_timing else None,
                 **(flat_top_logprobs or {}))
 
             return GenerateReqOutput(text=text, output_ids=output_ids, meta_info=meta,
