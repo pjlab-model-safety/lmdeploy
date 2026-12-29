@@ -8,6 +8,7 @@ import shortuuid
 from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, SerializeAsAny
 
 from lmdeploy.messages import RoutedExpertsFormat, RoutedExpertsPayload
+from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
 
 
 class ErrorResponse(BaseModel):
@@ -667,6 +668,12 @@ class GenerateReqInput(BaseModel):
         default=None,
         description=('Additional kwargs to pass to the HF processor'),
     )
+    # PD disaggregation. Prefill side: ``with_cache`` returns the KV cache
+    # handle, ``preserve_cache`` keeps it until the decode side frees it.
+    # Decode side: ``migration_request`` pulls the prefill KV cache.
+    with_cache: bool = False
+    preserve_cache: bool = False
+    migration_request: MigrationRequest | None = None
 
 
 class GenerateReqMetaOutput(BaseModel):
@@ -706,10 +713,17 @@ class GenerateReqOutput(BaseModel):
     # SerializeAsAny keeps the fields of GenerateReqFlatMetaOutput.
     meta_info: SerializeAsAny[GenerateReqMetaOutput]
     prompt_token_ids: list[int] | None = None
+    # PD prefill (``with_cache``): engine session owning the cache, its
+    # blocks and the sampled first token, as passed to ``MigrationRequest``.
+    cache_session_id: int | None = None
+    cache_block_ids: list[int] | None = None
+    remote_token_ids: list[int] | None = None
 
     def to_wire_json(self) -> str:
-        # Exclude only the absent extension; serialize large scoring arrays directly to JSON.
-        return self.model_dump_json(exclude={'prompt_token_ids'} if self.prompt_token_ids is None else None)
+        # Extensions absent from the response stay off the wire; serialize large scoring arrays directly to JSON.
+        absent = {name for name in ('prompt_token_ids', 'cache_session_id', 'cache_block_ids', 'remote_token_ids')
+                  if getattr(self, name) is None}
+        return self.model_dump_json(exclude=absent)
 
 
 class AbortRequest(BaseModel):
